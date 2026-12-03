@@ -1,5 +1,3 @@
-import async from "async";
-
 import {
   AfterErrorContext,
   AfterErrorHook,
@@ -20,6 +18,8 @@ import {
   prepareRequestHeaders,
   prepareResponseBody,
   prepareResponseHeaders,
+  runWithWorkerPool,
+  ShardLedger,
   splitPdf,
   stringToBoolean,
 } from "./utils/index.js";
@@ -62,6 +62,18 @@ export class SplitPdfHook
    * Maps parallel requests to client operation.
    */
   partitionRequests: Record<string, Promise<unknown>> = {};
+
+  /**
+   * Maps shard ledgers to client operation. The ledger is the serial
+   * mutation point tracking which shards were claimed, finished or failed.
+   */
+  partitionLedgers: Record<string, ShardLedger> = {};
+
+  /**
+   * Maps a file dedup key to the operation currently sending it, so the
+   * same file is never split and sent twice at the same time.
+   */
+  private inFlightOperations: Map<string, string> = new Map();
 
   /**
    * Initializes Split PDF Hook.
@@ -146,6 +158,34 @@ export class SplitPdfHook
       }
     }
 
+    const dedupKey = [
+      file.name,
+      file.size,
+      pageRangeStart,
+      pageRangeEnd,
+      startingPageNumber,
+    ].join(":");
+
+    const inFlightOperationID = this.inFlightOperations.get(dedupKey);
+    if (
+      inFlightOperationID !== undefined &&
+      this.partitionRequests[inFlightOperationID]
+    ) {
+      // The same file is already being split and sent by another call.
+      // Attach to that operation instead of sending the same pages twice.
+      this.partitionRequests[operationID] = this.partitionRequests[
+        inFlightOperationID
+      ] as Promise<unknown>;
+      this.partitionSuccessfulResponses[operationID] = this
+        .partitionSuccessfulResponses[inFlightOperationID] as Response[];
+      this.partitionFailedResponses[operationID] = this
+        .partitionFailedResponses[inFlightOperationID] as Response[];
+      this.partitionLedgers[operationID] = this.partitionLedgers[
+        inFlightOperationID
+      ] as ShardLedger;
+      return new Request("https://no-op/");
+    }
+
     const splits = await splitPdf(pdf, splitSize, pageRangeStart, pageRangeEnd);
 
     const oneSecond = 1000;
@@ -156,7 +196,6 @@ export class SplitPdfHook
 
     const requests: Request[] = [];
 
-    let setIndex = 1
     for (const { content, startPage } of splits) {
       // Both startPage and startingPageNumber are 1-based, so we need to subtract 1
       const firstPageNumber = startPage + startingPageNumber - 1;
@@ -173,11 +212,13 @@ export class SplitPdfHook
         signal: AbortSignal.timeout(sixtyMinutes)
       });
       requests.push(req);
-      setIndex+=1;
     }
 
     this.partitionSuccessfulResponses[operationID] = new Array(requests.length);
     this.partitionFailedResponses[operationID] = new Array(requests.length);
+    const ledger = new ShardLedger(requests.length);
+    this.partitionLedgers[operationID] = ledger;
+    this.inFlightOperations.set(dedupKey, operationID);
 
     const allowFailed = this.allowFailed;
 
@@ -199,8 +240,15 @@ export class SplitPdfHook
     const retryCodes = ["502", "503", "504"];
 
 
-    this.partitionRequests[operationID] = async.parallelLimit(
-      requests.map((req, pageIndex) => async () => {
+    this.partitionRequests[operationID] = runWithWorkerPool(
+      requests,
+      concurrencyLevel,
+      async (req, pageIndex) => {
+        // Serial claim step: a shard that was already claimed or finished
+        // is never sent again.
+        if (!ledger.claim(pageIndex)) {
+          return;
+        }
         const pageNumber = pageIndex + startingPageNumber;
         let retryCount = 0;
         try {
@@ -215,26 +263,50 @@ export class SplitPdfHook
               { config: retryConfig, statusCodes: retryCodes }
           );
           if (response.status === 200) {
-            (this.partitionSuccessfulResponses[operationID] as Response[])[pageIndex] =
-              response.clone();
+            this.recordShardResult(operationID, pageIndex, response.clone(), true);
           } else {
-            (this.partitionFailedResponses[operationID] as Response[])[pageIndex] =
-              response.clone();
-              if (!allowFailed) {
-                throw new Error(`Failed to send request for page ${pageNumber}.`);
-              }
+            this.recordShardResult(operationID, pageIndex, response.clone(), false);
+            if (!allowFailed) {
+              throw new Error(`Failed to send request for page ${pageNumber}.`);
+            }
           }
         } catch (e) {
+          ledger.recordFailed(pageIndex);
           console.error(`Failed to send request for page ${pageNumber}.`, e);
           if (!allowFailed) {
             throw e;
           }
         }
-      }),
-      concurrencyLevel
+      }
     );
 
     return new Request("https://no-op/");
+  }
+
+  /**
+   * Serial backfill step for a finished shard: stores the response and
+   * updates the ledger in a single synchronous mutation, so each shard is
+   * written to the ledger exactly once, right after its own request settles.
+   * @param operationID - The ID of the operation the shard belongs to.
+   * @param pageIndex - The index of the shard within the operation.
+   * @param response - The response received for the shard.
+   * @param success - Whether the shard finished successfully.
+   */
+  private recordShardResult(
+    operationID: string,
+    pageIndex: number,
+    response: Response,
+    success: boolean
+  ): void {
+    if (success) {
+      (this.partitionSuccessfulResponses[operationID] as Response[])[pageIndex] =
+        response;
+      this.partitionLedgers[operationID]?.recordDone(pageIndex);
+    } else {
+      (this.partitionFailedResponses[operationID] as Response[])[pageIndex] =
+        response;
+      this.partitionLedgers[operationID]?.recordFailed(pageIndex);
+    }
   }
 
     /**
@@ -370,6 +442,12 @@ export class SplitPdfHook
     delete this.partitionSuccessfulResponses[operationID];
     delete this.partitionFailedResponses[operationID];
     delete this.partitionRequests[operationID];
+    delete this.partitionLedgers[operationID];
+    for (const [dedupKey, inFlightOperationID] of this.inFlightOperations) {
+      if (inFlightOperationID === operationID) {
+        this.inFlightOperations.delete(dedupKey);
+      }
+    }
   }
 
   /**
@@ -388,8 +466,16 @@ export class SplitPdfHook
     }
     await requests;
 
-    responseMap.set("success", this.partitionSuccessfulResponses[operationID]?.filter((e) => e) ?? []);
-    responseMap.set("failed", this.partitionFailedResponses[operationID]?.filter((e) => e) ?? []);
+    const ledger = this.partitionLedgers[operationID];
+    const successfulResponses = this.partitionSuccessfulResponses[operationID] ?? [];
+    const failedResponses = this.partitionFailedResponses[operationID] ?? [];
+
+    // Only export shards the ledger confirms as done.
+    responseMap.set(
+      "success",
+      successfulResponses.filter((res, index) => res && (!ledger || ledger.isDone(index)))
+    );
+    responseMap.set("failed", failedResponses.filter((res) => res));
     return responseMap
   }
 }
